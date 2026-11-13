@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoalpha.core.runner import _normalize_targets
 from autoalpha.execution.alpaca import AlpacaExecutor
 from autoalpha.research.memory import HypothesisMemory
+from promotion_status import PAPER as PAPER_PNL, VAULT as VAULT_RESULTS, gate_verdict, pooled_alpha
 from run_paper import load_strategy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s", datefmt="%H:%M:%S")
@@ -49,6 +50,13 @@ STATE_PATH = LIVE_DIR / "small_state.json"
 ORDERS_LOG = LIVE_DIR / "small_orders.jsonl"
 VAULT = Path("data/vault_data.parquet")
 WINDOW = (8 * 60, 9 * 60 + 25)  # ET minutes; opg orders are rejected after 9:28
+REVIEW_AFTER_DAYS = 28    # calendar days of rehearsal before the real-money review
+MAX_TRACKING_GAP = 0.005  # |account - simulated| per month
+# Evidence ladder (PLAN.md Phase 6): real-money capital by the signal's pooled holdout+paper
+# alpha t. Up one rung after LADDER_DAYS consecutive days at or above the next threshold,
+# down immediately. The top rung also needs promotion_status.gate_verdict to pass.
+LADDER = [(0.5, 10_000), (1.0, 25_000), (1.5, 50_000), (2.0, 100_000)]
+LADDER_DAYS = 20
 
 
 def load_state() -> dict:
@@ -109,9 +117,83 @@ def report_line(signal_results: list[dict]) -> str | None:
         rets = rets[pd.to_datetime(rets.index) > pd.Timestamp(state["start_date"])]
         sim_txt = f"{(1 + rets).prod() - 1:+.2%}"
     kind = "paper" if state.get("paper", True) else "REAL MONEY"
-    return (f"*Small account ($10k {kind}, {state['signal']}):* equity ${equity:,.0f} ({acct:+.2%}) "
+    line = (f"*Small account ($10k {kind}, {state['signal']}):* equity ${equity:,.0f} ({acct:+.2%}) "
             f"vs simulated {sim_txt} since {state['start_date']} · last run {state.get('last_run')}: "
             f"{state.get('last_targets', 0)} names, {state.get('last_orders', 0)} orders, {state.get('last_rejected', 0)} rejected legs")
+    review = pd.Timestamp(state["start_date"]) + pd.Timedelta(days=REVIEW_AFTER_DAYS)
+    go = [f"review {review.date()}"]
+    if sim and len(rets):
+        gap = abs(acct - ((1 + rets).prod() - 1))
+        if len(rets) < 21:  # day-one costs would dominate a per-month extrapolation
+            go.append(f"tracking gap {gap:.2%} over {len(rets)} days (target <{MAX_TRACKING_GAP:.1%}/mo)")
+        else:
+            gap = gap / len(rets) * 21
+            go.append(f"tracking gap {gap:.2%}/mo ({'ok' if gap < MAX_TRACKING_GAP else 'target'} <{MAX_TRACKING_GAP:.1%})")
+    try:  # the ladder must not cost the account line
+        go.append(ladder_text(state["signal"]))
+    except Exception as exc:
+        log.warning("ladder failed: %s", exc)
+        go.append(f"ladder unavailable — {type(exc).__name__}")
+    return line + "\n  Go-live: " + " · ".join(go)
+
+
+def ladder_walk(ts: list[float]) -> tuple[int, int]:
+    """Replay the ladder over a daily pooled-t series, oldest first.
+
+    Returns (rung, streak): rung 0 is paper only, rung k is LADDER[k-1]; streak is the
+    consecutive days so far at or above the next rung's threshold."""
+    rung = streak = 0
+    for t in ts:
+        eligible = sum(t >= thr for thr, _ in LADDER)
+        rung = min(rung, eligible)  # down immediately
+        streak = streak + 1 if eligible > rung else 0
+        if streak >= LADDER_DAYS:
+            rung, streak = rung + 1, 0
+    return rung, streak
+
+
+def pooled_t_history(signal: str, vault: dict, paper: dict) -> tuple[pd.Series, dict]:
+    """Pooled holdout+paper alpha t as it stood after each paper day, and today's full stats.
+
+    The ladder replays this whole series: it rates the evidence, so days before any real
+    money count."""
+    sig = next((s for s in paper.get("signals", []) if s["name"] == signal), None)
+    if sig is None:
+        return pd.Series(dtype=float), {"available": False}
+    bm = paper.get("benchmark", {}).get("daily_returns", {})
+    out, last = {}, {"available": False}
+    for d in sorted(sig["daily_returns"]):
+        cut = {"signals": [{"name": signal, "daily_returns": {k: v for k, v in sig["daily_returns"].items() if k <= d}}],
+               "benchmark": {"daily_returns": {k: v for k, v in bm.items() if k <= d}}}
+        last = pooled_alpha(signal, vault, cut)
+        if last.get("available"):
+            out[d] = last["alpha_t"]
+    return pd.Series(out, dtype=float), last
+
+
+def ladder_text(signal: str) -> str:
+    vault, paper = json.loads(VAULT_RESULTS.read_text()), json.loads(PAPER_PNL.read_text())
+    ts, today = pooled_t_history(signal, vault, paper)
+    if not today.get("available"):
+        return "ladder: no pooled result"
+    rung, streak = ladder_walk(ts.tolist())
+    forward = next(s for s in paper["signals"] if s["name"] == signal)
+    blocked = []
+    if rung == len(LADDER):
+        passed, blocked = gate_verdict(vault.get("signals", {}).get(signal, {}), forward, today)
+        if not passed:
+            rung, streak = rung - 1, 0
+    t, ir, n = today["alpha_t"], today["information_ratio"], today["n_overlap"]
+    txt = f"pooled t={t:.2f} → eligible " + (f"${LADDER[rung - 1][1] // 1000}k" if rung else "paper only")
+    if rung < len(LADDER):
+        thr, cap = LADDER[rung]
+        txt += f" · next ${cap // 1000}k at t≥{thr}: {streak}/{LADDER_DAYS} days"
+        if blocked:
+            txt += f", gate blocks: {', '.join(blocked)}"
+        elif t < thr:
+            txt += (f", ~{max(int((thr / ir) ** 2 * 252) - n, 1)} more paper days at IR {ir:.2f}"
+                    if ir > 0 else ", IR ≤ 0")
+    return txt
 
 
 def main() -> None:
