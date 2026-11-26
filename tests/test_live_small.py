@@ -53,3 +53,13 @@ def test_ladder_text(tmp_path, monkeypatch):
     monkeypatch.setattr(rls, "pooled_t_history", lambda *a: (pd.Series([2.5] * 80), {**today, "alpha_t": 2.5}))
     monkeypatch.setattr(rls, "gate_verdict", lambda *a: (False, ["holdout DD=35%"]))
     assert rls.ladder_text("sig").endswith("eligible $50k · next $100k at t≥2.0: 0/20 days, gate blocks: holdout DD=35%")
+
+
+def test_vix_flat_waits_for_reentry_level():
+    # 2026-11-17..20 closes: 25.46, 24.56, 28.44, 35.89 — the buffer stays flat through the 24.56 dip
+    flat, seen = False, []
+    for vix in (19.3, 25.46, 24.56, 28.44, 35.89, 23.0, 21.9, 24.0):
+        flat = rls.vix_flat(vix, flat)
+        seen.append(flat)
+    assert seen == [False, True, True, True, True, True, False, False]
+    assert rls.vix_flat(float("nan"), True) and not rls.vix_flat(float("nan"), False)

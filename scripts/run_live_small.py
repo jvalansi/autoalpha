@@ -57,6 +57,10 @@ MAX_TRACKING_GAP = 0.005  # |account - simulated| per month
 # down immediately. The top rung also needs promotion_status.gate_verdict to pass.
 LADDER = [(0.5, 10_000), (1.0, 25_000), (1.5, 50_000), (2.0, 100_000)]
 LADDER_DAYS = 20
+# The signal goes flat when the prior close of VIX is above 25. Hovering around 25 sold and
+# rebought the whole ~140-name book on alternate days (2026-11-18..20), so once flat,
+# stay flat until VIX closes below VIX_REENTRY.
+VIX_EXIT, VIX_REENTRY = 25.0, 22.0
 
 
 def load_state() -> dict:
@@ -135,6 +139,12 @@ def report_line(signal_results: list[dict]) -> str | None:
         log.warning("ladder failed: %s", exc)
         go.append(f"ladder unavailable — {type(exc).__name__}")
     return line + "\n  Go-live: " + " · ".join(go)
+
+
+def vix_flat(vix: float, was_flat: bool) -> bool:
+    if pd.isna(vix):  # a missing print must not clear the latch
+        return was_flat
+    return vix > VIX_EXIT or (was_flat and vix >= VIX_REENTRY)
 
 
 def ladder_walk(ts: list[float]) -> tuple[int, int]:
@@ -230,6 +240,11 @@ def main() -> None:
         raise SystemExit(f"vault ends {bar_date.date()}, expected {prev_session.date()} — not trading on stale data")
 
     targets = _normalize_targets(signal_strategy(SIGNAL).predict(bar, bar_date=bar_date))
+    vix = float(bar["vix"].iloc[0])
+    flat = vix_flat(vix, state.get("vix_flat", False))
+    if flat and targets:
+        log.info("VIX %.2f: flat until a close below %.0f — holding cash", vix, VIX_REENTRY)
+        targets = {}
     prices = {t: float(p) for t, p in bar["Close"].items() if pd.notna(p) and p > 0}
     equity = executor.account_equity()
     log.info("%s: %d names, gross %.2f, equity $%.2f", SIGNAL, len(targets), sum(targets.values()), equity)
@@ -239,7 +254,7 @@ def main() -> None:
         # repeated by the second cron fire, which could stack orders on top of ones
         # whose cancellation hasn't settled. A partial book is fixed by the next day's run.
         # Counts reset with it, so a dead run can't report the previous day's as its own.
-        state.update(last_run=str(today.date()), last_targets=0, last_orders=0, last_rejected=0)
+        state.update(last_run=str(today.date()), last_targets=0, last_orders=0, last_rejected=0, vix_flat=flat)
         save_state(state)
     executor.execute(targets, today.date(), prices)
     # orders whose split dropped every leg (sub-share delta on an unfractionable name) never reached the broker

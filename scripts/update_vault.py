@@ -6,6 +6,7 @@ and appends new rows to vault_data.parquet.
 
 Usage:
     python scripts/update_vault.py
+    python scripts/update_vault.py --backfill-macro   # refill yields/spread for all stored dates
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ warnings.filterwarnings("ignore")
 VAULT_PATH = Path("data/vault_data.parquet")
 LOOKBACK_DAYS = 260  # enough for 252-day pct_from_52w_high
 BATCH_SIZE = 200
+MACRO_LOOKBACK_DAYS = 30  # FRED posts with a lag; covers long holiday gaps too
 
 
 def fetch_fred_series(series_id: str, start: str, end: str) -> pd.Series:
@@ -50,6 +52,45 @@ def fetch_fred_series(series_id: str, start: str, end: str) -> pd.Series:
     except Exception as exc:
         log.warning("FRED %s failed: %s", series_id, exc)
         return pd.Series(dtype=float)
+
+
+def fetch_macro(start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    """FRED rates and spread, forward-filled onto every calendar day in [start, end).
+
+    FRED posts a day's yields a day or two later, so the run that appends a bar usually
+    has no row for that date; a plain lookup then stored NaN for every vault day. Fetch
+    with a lookback and carry the last published value forward (the loop data ffills too).
+    """
+    s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+    series = [fetch_fred_series(sid, s, e).rename(col)
+              for sid, col in (("DGS10", "yield_10y"), ("DGS2", "yield_2y"), ("BAA10Y", "credit_spread"))]
+    if all(x.empty for x in series):
+        return pd.DataFrame()
+    macro = pd.concat(series, axis=1)
+    macro = macro.reindex(macro.index.union(pd.date_range(start, end - pd.Timedelta(days=1)))).ffill()
+    macro["yield_curve"] = macro["yield_10y"] - macro["yield_2y"]
+    return macro
+
+
+def backfill_macro() -> None:
+    """Overwrite the vault's macro columns from FRED for every stored date."""
+    macro_cols = ["yield_10y", "yield_2y", "credit_spread", "yield_curve"]
+    schema = pq.read_schema(VAULT_PATH)
+    dates = pd.to_datetime(pq.read_table(VAULT_PATH, columns=["date"]).column("date").to_pandas())
+    macro = fetch_macro(dates.min() - pd.Timedelta(days=MACRO_LOOKBACK_DAYS), dates.max() + pd.Timedelta(days=1))
+    if macro.empty or macro.isna().all().any():
+        raise SystemExit("a FRED series failed — vault left unchanged")
+    tmp = Path(str(VAULT_PATH) + ".tmp")
+    with pq.ParquetWriter(str(tmp), schema) as writer:
+        for batch in pq.ParquetFile(VAULT_PATH).iter_batches():
+            df = batch.to_pandas()
+            idx = pd.to_datetime(df.index.get_level_values("date") if "date" not in df.columns else df["date"])
+            for col in macro_cols:
+                df[col] = macro[col].reindex(idx).to_numpy()
+            writer.write_table(pa.Table.from_pandas(df).select(schema.names).cast(schema))
+    tmp.rename(VAULT_PATH)
+    log.info("Backfilled macro for %d dates (%d still NaN)", dates.nunique(),
+             int(macro["yield_curve"].reindex(dates.unique()).isna().sum()))
 
 
 def compute_features(close_history: pd.Series, new_ohlcv: pd.DataFrame) -> pd.DataFrame:
@@ -186,13 +227,7 @@ def main() -> None:
     start_str = fetch_start.strftime("%Y-%m-%d")
     end_str = fetch_end.strftime("%Y-%m-%d")
     log.info("Fetching macro data...")
-    dgs10 = fetch_fred_series("DGS10", start_str, end_str).rename("yield_10y")
-    dgs2 = fetch_fred_series("DGS2", start_str, end_str).rename("yield_2y")
-    spread = fetch_fred_series("BAA10Y", start_str, end_str).rename("credit_spread")
-    macro_new = pd.concat([dgs10, dgs2, spread], axis=1) if any(not s.empty for s in [dgs10, dgs2, spread]) else pd.DataFrame()
-    if not macro_new.empty:
-        macro_new = macro_new.ffill()
-        macro_new["yield_curve"] = macro_new.get("yield_10y", pd.Series()) - macro_new.get("yield_2y", pd.Series())
+    macro_new = fetch_macro(fetch_start - pd.Timedelta(days=MACRO_LOOKBACK_DAYS), fetch_end)
     log.info("Macro: %d rows fetched", len(macro_new))
 
     try:
@@ -326,4 +361,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    backfill_macro() if "--backfill-macro" in sys.argv else main()
