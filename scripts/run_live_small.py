@@ -2,8 +2,9 @@
 
 Rehearsal for real money at small size: the same targets the $100k simulated paper
 book trades (scripts/run_paper.py), sized off this account's equity, with
-fractional remainders (AlpacaExecutor(fractional_remainder=True): whole shares
-market-on-open, the rest as a day market order) so ~140 names fit in $10k. The
+fractional shares (one `day` market order per name, queued pre-market for the open;
+unfractionable names round down to whole shares) so ~140 names fit in $10k. Until
+2026-11-27 whole shares went market-on-open, but the paper account expired ~90% of those. The
 nightly report compares this account with the simulated book for the same signal.
 
   - Runs pre-market (08:00-09:25 ET) on trading days, once per day, after the
@@ -49,7 +50,7 @@ LIVE_DIR = Path("data/live")
 STATE_PATH = LIVE_DIR / "small_state.json"
 ORDERS_LOG = LIVE_DIR / "small_orders.jsonl"
 VAULT = Path("data/vault_data.parquet")
-WINDOW = (8 * 60, 9 * 60 + 25)  # ET minutes; opg orders are rejected after 9:28
+WINDOW = (8 * 60, 9 * 60 + 25)  # ET minutes; orders queue for the open
 REVIEW_AFTER_DAYS = 28    # calendar days of rehearsal before the real-money review
 MAX_TRACKING_GAP = 0.005  # |account - simulated| per month
 # Evidence ladder (PLAN.md Phase 6): real-money capital by the signal's pooled holdout+paper
@@ -78,7 +79,7 @@ def executor_from_env(dry_run: bool = False) -> AlpacaExecutor:
     return AlpacaExecutor(api_key=os.environ.get("ALPACA_10K_API_KEY", ""),
                           secret_key=os.environ.get("ALPACA_10K_SECRET_KEY", ""),
                           base_url=os.environ.get("ALPACA_10K_BASE_URL") or None,
-                          fractional_remainder=True, dry_run=dry_run)
+                          fractional_remainder=True, time_in_force="day", dry_run=dry_run)
 
 
 def signal_strategy(name: str):
@@ -234,6 +235,10 @@ def main() -> None:
         log.info("%s is not a trading day", today.date())
         return
     prev_session = sessions[sessions < today][-1]
+
+    if not args.dry_run and executor.market_is_open():
+        # day market orders would fill intraday, not at the open the simulation assumes
+        raise SystemExit("market is open — orders must queue pre-market for the open")
 
     bar_date, bar = latest_bar()
     if bar_date != prev_session:

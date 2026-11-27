@@ -7,7 +7,10 @@ close and before 9:28 ET), and `opg` does not support fractional shares — henc
 whole-share rounding by default. With `fractional_remainder=True` each order is
 split: the whole shares go as `opg`, the fractional rest as a `day` market order
 (Alpaca accepts fractional only with `day`), which queues for the regular open.
-Names Alpaca doesn't mark `fractionable` keep whole shares only.
+With `fractional_remainder=True, time_in_force="day"` the whole order goes as one
+`day` market order — the paper account expired ~90% of whole-share `opg` legs
+unfilled (2026-11-02..25) while every `day` leg filled. Names Alpaca doesn't mark
+`fractionable` keep whole shares only.
 
 Credentials come from the environment:
 
@@ -81,8 +84,8 @@ class AlpacaExecutor(LiveExecutor):
         # `opg` (market-on-open) cannot be fractional — Alpaca rejects it.
         if time_in_force == "opg" and allow_fractional:
             raise ValueError("Alpaca does not accept fractional shares for opg orders")
-        if fractional_remainder and (time_in_force != "opg" or allow_fractional):
-            raise ValueError("fractional_remainder splits opg orders; use allow_fractional for day orders")
+        if fractional_remainder and (time_in_force not in ("opg", "day") or allow_fractional):
+            raise ValueError("fractional_remainder takes time_in_force opg or day, without allow_fractional")
 
         super().__init__(
             overlay=overlay,
@@ -204,7 +207,8 @@ class AlpacaExecutor(LiveExecutor):
         return self._request("POST", "/v2/orders", json=payload)
 
     def _place_split(self, symbol: str, qty: float, side: str, price: float | None) -> dict:
-        """Whole shares as opg, the fractional rest as a day market order.
+        """Whole shares as opg, the fractional rest as a day market order — or, with
+        time_in_force="day", both in a single day order.
 
         A rejected leg is recorded, not raised: one unfractionable or below-minimum
         remainder must not stop the rest of the book from being reconciled."""
@@ -215,10 +219,14 @@ class AlpacaExecutor(LiveExecutor):
             rest = 0.0
         # buys below the broker minimum are skipped; sells are always sent so a
         # fractional remainder can be closed out instead of lingering as dust
-        if side == "buy" and price is not None and rest * price < self._min_order_notional:
+        if (self._time_in_force == "opg" and side == "buy" and price is not None
+                and rest * price < self._min_order_notional):
             rest = 0.0
+        split = (("opg", whole, "opg"), ("day", rest, "day"))
+        if self._time_in_force == "day":
+            split = (("day", round(whole + rest, 9) if rest else whole, "day"),)
         legs = {}
-        for leg, q, tif in (("opg", whole, "opg"), ("day", rest, "day")):
+        for leg, q, tif in split:
             if q <= 0:
                 continue
             payload = {"symbol": sym, "qty": str(q), "side": side, "type": "market", "time_in_force": tif}
@@ -235,8 +243,9 @@ class AlpacaExecutor(LiveExecutor):
     # ------------------------------------------------------------------
 
     def cancel_open_orders(self) -> None:
-        """Cancel all open orders. Stale opg orders from a prior run would
-        otherwise fill alongside today's, doubling the intended position."""
+        """Cancel all open orders. Pending orders from a prior run (stale opg, or
+        pre-market day orders from a same-morning re-run) would otherwise fill
+        alongside today's, doubling the intended position."""
         if self._dry_run:
             logger.info("DRY RUN — would cancel all open orders")
             return

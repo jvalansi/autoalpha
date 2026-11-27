@@ -373,10 +373,20 @@ class TestAlpacaExecutor:
             ("BRK.B", "2", "opg", "buy"), ("AAPL", "0.004", "day", "sell"),
             ("AAPL", "2", "opg", "sell"), ("AAPL", "0.999999999", "day", "sell")]
 
-    def test_fractional_remainder_requires_opg(self):
+        sent.clear()
+        ex = AlpacaExecutor(api_key="k", secret_key="s", session=_Session(), fractional_remainder=True,
+                            time_in_force="day")
+        assert set(ex._place_order("AAPL", 3.25, "buy", price=200.0)) == {"day"}  # one order, not two
+        ex._place_order("BRK-B", 2.7, "buy", price=480.0)    # not fractionable: whole shares only
+        ex._place_order("AAPL", 2.999999999, "sell")
+        ex._place_order("AAPL", 3.004, "buy", price=200.0)  # $0.80 remainder kept: the order is $600
+        assert [(o["symbol"], o["qty"], o["time_in_force"]) for o in sent] == [
+            ("AAPL", "3.25", "day"), ("BRK.B", "2", "day"), ("AAPL", "2.999999999", "day"), ("AAPL", "3.004", "day")]
+
+    def test_fractional_remainder_rejects_other_tifs(self):
         from autoalpha.execution.alpaca import AlpacaExecutor
         with pytest.raises(ValueError):
-            AlpacaExecutor(api_key="k", secret_key="s", time_in_force="day", fractional_remainder=True)
+            AlpacaExecutor(api_key="k", secret_key="s", time_in_force="gtc", fractional_remainder=True)
 
     def test_symbols_map_between_yfinance_and_alpaca(self):
         # 2026-10-01: MKC-V in a snapshot request → 400 "invalid symbol", crashing the run
